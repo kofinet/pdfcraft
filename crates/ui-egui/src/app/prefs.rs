@@ -113,6 +113,7 @@ impl PdfCraftApp {
             "always_default_view": self.always_default_view,
             "highlight_fields": self.view_defaults.highlight_fields,
             "units": self.units,
+            "color_a4_feeders": self.scan.color_a4_feeders,
             "language": self.language,
             "reading_colors": self.reading_colors,
             // Null follows the system's text scaling.
@@ -419,6 +420,9 @@ impl PdfCraftApp {
         // Scan & OCR choices (language, engine, strategy, output mode, preprocessing and skip
         // flags); unknown or malformed values keep the defaults.
         self.ocr_draft.apply_pref(&v["ocr"]);
+        if let Ok(feeders) = serde_json::from_value(v["color_a4_feeders"].clone()) {
+            self.scan.color_a4_feeders = feeders;
+        }
         if let Some(defaults) = v["default_zoom"].as_str().and_then(|zoom| self.view_defaults.with_zoom(zoom)) {
             self.view_defaults = defaults;
         }

@@ -33,6 +33,22 @@ impl Session {
         self.write_new(&pdfcraft_create::from_images_with_resolution(images, resolution)?)
     }
 
+    /// Create image pages using the horizontal and vertical DPI supplied for each input.
+    pub fn create_from_images_at_page_dpi<'a, N: AsRef<str>>(
+        &self,
+        images: impl IntoIterator<Item = (N, &'a [u8], (u32, u32))>,
+    ) -> Result<Arc<Vec<u8>>, EditError> {
+        guard(|| self.write_new(&pdfcraft_create::from_images_at_page_dpi(images)?)).map_err(EditError::Source)?
+    }
+
+    /// Create image pages with delivered DPI and each image's optional portrait sheet size in points.
+    pub fn create_from_images_at_page_dpi_with_sheet<'a, N: AsRef<str>>(
+        &self,
+        images: impl IntoIterator<Item = (N, &'a [u8], (u32, u32), Option<(f64, f64)>)>,
+    ) -> Result<Arc<Vec<u8>>, EditError> {
+        guard(|| self.write_new(&pdfcraft_create::from_images_at_page_dpi_with_sheet(images)?)).map_err(EditError::Source)?
+    }
+
     /// A new document from plain text (US Letter, 11 pt Helvetica, or the bundled Inter face for
     /// text with Latin, Greek or Cyrillic letters Helvetica can't draw). Text neither can draw is
     /// refused, naming the line and the character (never set as `?`).

@@ -52,6 +52,29 @@ fn blank_documents() {
 }
 
 #[test]
+fn optional_scan_sheets_pad_at_native_dpi_and_keep_oversized_rasters() {
+    let png = png_bytes(false);
+    let a4 = (210.0 * 72.0 / 25.4, 297.0 * 72.0 / 25.4);
+    let doc = reopen(
+        &from_images_at_page_dpi_with_sheet([
+            ("portrait.png", png.as_slice(), (144, 36), Some(a4)),
+            ("landscape.png", png.as_slice(), (144, 144), Some(a4)),
+            ("native.png", png.as_slice(), (144, 144), None),
+            ("oversize.png", png.as_slice(), (1, 1), Some((10.0, 20.0))),
+        ])
+        .unwrap(),
+    );
+    let media: Vec<_> = pages(&doc).iter().map(media).collect();
+    for (actual, expected) in media.iter().zip([(a4.0, a4.1), (a4.1, a4.0), (2.0, 1.0), (288.0, 144.0)]) {
+        assert!((actual[2] - expected.0).abs() < 0.001 && (actual[3] - expected.1).abs() < 0.001, "{actual:?}");
+    }
+    let content = page_contents(&doc);
+    assert_eq!(content[0], format!("q 2.000 0 0 4.000 0 {:.3} cm /Im0 Do Q\n", a4.1 - 4.0));
+    assert_eq!(content[1], format!("q 2.000 0 0 1.000 0 {:.3} cm /Im0 Do Q\n", a4.0 - 1.0));
+    assert_eq!(content[3], "q 288.000 0 0 144.000 0 0 cm /Im0 Do Q\n");
+}
+
+#[test]
 fn images_become_pages_at_their_resolution() {
     let doc =
         from_images(&[("photo.png".into(), png_bytes(true)), ("scan.jpg".into(), jpeg_bytes()), ("flat.png".into(), png_bytes(false))]).unwrap();

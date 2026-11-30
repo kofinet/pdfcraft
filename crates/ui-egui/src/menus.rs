@@ -428,7 +428,7 @@ impl PdfCraftApp {
     /// View ▸ Tools: the All tools groups, each a submenu of its ready tools that no other menu
     /// lists, sections apart.
     fn tools_menu(&self, used: &[&str], mac: bool) -> Vec<Node> {
-        // A command several groups list (From scanner… is under Create, Organize pages and Scan & OCR) sits in the first.
+        // Commands shared by several groups have one menu entry.
         let mut seen: Vec<&str> = Vec::new();
         TOOL_GROUPS
             .iter()
@@ -440,6 +440,10 @@ impl PdfCraftApp {
                     for tool in section.items.iter().filter(|t| t.availability == Availability::Ready) {
                         let actions: &[&'static str] = if tool.actions.is_empty() { std::slice::from_ref(&tool.command) } else { tool.actions };
                         for &id in actions {
+                            // From scanner is also a Create and Organize tool. Give it the Scan & OCR menu entry.
+                            if id == "scan.acquire" && group.id != "scan" {
+                                continue;
+                            }
                             if commands::command(id).is_none() || used.contains(&id) || seen.contains(&id) {
                                 continue;
                             }
@@ -734,6 +738,25 @@ mod tests {
                 "{id} runs something"
             );
         }
+    }
+
+    #[test]
+    fn the_scan_and_ocr_menu_offers_from_scanner_without_a_document() {
+        fn submenu<'a>(nodes: &'a [Node], name: &str) -> &'a [Node] {
+            nodes
+                .iter()
+                .find_map(|node| match node {
+                    Node::Submenu { label, children, .. } if label == name => Some(children.as_slice()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {name} submenu"))
+        }
+
+        let (app, ctx) = app(&[]);
+        let bar = linux(&app, &ctx);
+        let view = bar.menu(MenuRole::View).expect("View menu");
+        let scanning = submenu(submenu(&view.children, "Tools"), "Scan & OCR");
+        assert!(scanning.iter().any(|node| matches!(node, Node::Item(item) if item.command.id == "scan.acquire" && item.enabled)));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::rc::Rc;
 use craft_scan::{
     Acquired, Backend, CancelToken, ChoiceField, Color, Compression, Connection, HandlingStatus, ImageChoices, ImageFormat, InferOptions, Intent,
     LengthSource, MAX_PAGES, Page, PageLengthSupport, PageSize, Reported, Rotation, ScanError, ScanSettings, Scanner, ScannerRef, Source, ValueSpan,
-    align_to_span, fit_region, listed_values, planned_frame, spanned_values,
+    align_to_span, listed_values, spanned_values,
 };
 use windows::Win32::Devices::ImageAcquisition::{
     DUPLEX, FEEDER, FLATBED, IWiaDataTransfer, IWiaDevMgr, IWiaDevMgr2, IWiaItem, IWiaItem2, IWiaPropertyStorage, IWiaTransfer, TYMED_CALLBACK,
@@ -30,6 +30,7 @@ use windows::Win32::System::Variant::{VT_BSTR, VT_CLSID, VT_I4, VT_LPWSTR, VT_UI
 use windows::core::{GUID, Interface};
 
 use crate::ffi::{self, ComInit, CrossThreadTransfer};
+use crate::frame::{VerifiedCrop, distinguish_wsd_axes, planned_frame};
 use crate::length::{self, Action, DeviceDetect, PropTable};
 use crate::rules::{self, describe_windows_error, handling_caps, status_from_bits};
 use crate::sinks::{Bands, TransferState, band_bytes, band_callback, finish_band, halt_feeder, transfer_callback};
@@ -625,7 +626,9 @@ fn acquire_pages(settings: &ScanSettings, route: &Cell<Option<(Source, bool)>>) 
     if let Some(compression) = settings.compression.as_deref() {
         write_compression(&item, compression)?;
     }
-    let from_dpi = u32::try_from(read_i4(&item, WIA_IPS_XRES).unwrap_or(200)).unwrap_or(200).max(1);
+    let from_x = u32::try_from(read_i4(&item, WIA_IPS_XRES).unwrap_or(200)).unwrap_or(200).max(1);
+    // Items without a usable current Y resolution still have the horizontal resolution as a fallback.
+    let from_y = read_i4(&item, WIA_IPS_YRES).ok().and_then(|dpi| u32::try_from(dpi).ok()).filter(|&dpi| dpi > 0).unwrap_or(from_x);
     let old_x = u32::try_from(read_i4(&item, WIA_IPS_XEXTENT).unwrap_or(0)).unwrap_or(0);
     let old_y = u32::try_from(read_i4(&item, WIA_IPS_YEXTENT).unwrap_or(0)).unwrap_or(0);
     let max = match source {
@@ -634,17 +637,12 @@ fn acquire_pages(settings: &ScanSettings, route: &Cell<Option<(Source, bool)>>) 
         Source::Auto => None,
     };
     let dpi_y = settings.dpi_y.unwrap_or(settings.dpi);
-    let frame = if let Some(region) = settings.region {
-        // Refuse a window that cannot be drawn before any resolution write.
-        let fitted = fit_region(region, max)?;
-        planned_frame(old_x, old_y, from_dpi, settings.dpi, Some(fitted), None)?
-    } else if old_x == 0 || old_y == 0 {
+    let region = if settings.region.is_none() && (old_x == 0 || old_y == 0) {
         // Some WSD items leave the extent at 0 until a window is written. The bed size is
         // already in thousandths of an inch, which is the unit a region uses. When the bed
         // size is missing too, leave the driver's own page size rather than writing 0.
         if let Some((width, height)) = max {
-            let full = craft_scan::Region { left: 0, top: 0, width, height };
-            planned_frame(old_x, old_y, from_dpi, settings.dpi, Some(full), None)?
+            Some(craft_scan::Region { left: 0, top: 0, width, height })
         } else {
             // The installed WSD item can be a named Flatbed whose format and extent never
             // arrived. Writing them on the root does not make Download start a job.
@@ -653,8 +651,10 @@ fn acquire_pages(settings: &ScanSettings, route: &Cell<Option<(Source, bool)>>) 
             return Err(ScanError::Failed("the scanner has no page size (empty item). Remove it in Windows and add it again while it is on.".into()));
         }
     } else {
-        planned_frame(old_x, old_y, from_dpi, settings.dpi, None, None)?
+        settings.region
     };
+    // Refuse a window that cannot be drawn before any resolution write.
+    let frame = planned_frame((old_x, old_y), (from_x, from_y), (settings.dpi, dpi_y), region, max)?;
     let dpi_x = as_i32(settings.dpi)?;
     let dpi_y_i = as_i32(dpi_y)?;
     require_choice(&item, WIA_IPS_XRES, dpi_x, "dpi")?;
@@ -793,6 +793,7 @@ fn acquire_pages(settings: &ScanSettings, route: &Cell<Option<(Source, bool)>>) 
 
     let page_rule = craft_scan::bw::PageRule::for_settings(settings)
         .with_length(craft_scan::bw::LengthPlan { source: length_source, infer: inferring.then(InferOptions::default) });
+    let crop = settings.region.and_then(|_| verified_crop(&item, (x, y), (settings.dpi, dpi_y), wsd_port, settings.rotation));
     let wanted_n = if page_count == 0 { usize::try_from(MAX_PAGES).unwrap_or(0) } else { usize::try_from(page_count).unwrap_or(0) };
     // Media type is a whole file or a banded callback. Inbox WSD (wsdscdrv) accepts a
     // TYMED_CALLBACK (128) write, starts CreateScanJob, then fails the banded transfer
@@ -826,6 +827,7 @@ fn acquire_pages(settings: &ScanSettings, route: &Cell<Option<(Source, bool)>>) 
                 y,
                 settings.color.depth(),
                 page_rule,
+                crop,
                 wanted_n,
                 pages_requested,
                 settings.progress.clone(),
@@ -884,6 +886,7 @@ fn acquire_pages(settings: &ScanSettings, route: &Cell<Option<(Source, bool)>>) 
         device: None,
         feeder: source == Source::Feeder,
         rule: page_rule,
+        crop,
         cancel: settings.cancel.clone(),
         progress: settings.progress.clone(),
         wire_byte_progress: wsd_port,
@@ -1377,6 +1380,32 @@ fn sheet_area(item: &IWiaPropertyStorage, root: &IWiaPropertyStorage) -> Option<
         .or_else(|| area_of(root, WIA_DPS_HORIZONTAL_SHEET_FEED_SIZE, WIA_DPS_VERTICAL_SHEET_FEED_SIZE))
 }
 
+/// Read back the crop after all settings have been written. Some WSD writes are best effort,
+/// so a request or a successful write alone cannot establish what the driver used.
+fn verified_crop(
+    item: &IWiaPropertyStorage,
+    extent: (u32, u32),
+    dpi: (u32, u32),
+    wsd_port: bool,
+    requested_rotation: Option<Rotation>,
+) -> Option<VerifiedCrop> {
+    let read = |id| ffi::read_property(item, id).ok().and_then(|value| i4_of(&value).ok());
+    let positive = |id| u32::try_from(read(id)?).ok().filter(|&value| value > 0);
+    let read_extent = (positive(WIA_IPS_XEXTENT)?, positive(WIA_IPS_YEXTENT)?);
+    let read_dpi = (positive(WIA_IPS_XRES)?, positive(WIA_IPS_YRES)?);
+    let rotation = read(WIA_IPS_ROTATION);
+    let known_axes = rotation.is_some_and(|value| value == Rotation::Portrait.driver() || value == Rotation::UpsideDown.driver());
+    // The dimensions cannot reveal a quarter turn of a square crop. For unequal densities,
+    // require the driver's rotation to confirm the axes in this case.
+    if extent.0 == extent.1 && dpi.0 != dpi.1 && !known_axes {
+        return None;
+    }
+    let allow_wsd_clip = wsd_port
+        && !matches!(requested_rotation, Some(Rotation::Landscape | Rotation::Left))
+        && (known_axes || (rotation.is_none() && distinguish_wsd_axes(extent, dpi)));
+    VerifiedCrop::from_readback(extent, dpi, read_extent, read_dpi, allow_wsd_clip)
+}
+
 /// Write a pixel position or extent. A published range's step is honored; otherwise the value is written as given.
 fn write_stepped(props: &IWiaPropertyStorage, id: u32, value: u32, positive: bool, soft: bool) -> Result<u32, ScanError> {
     let mut number = as_i32(value)?;
@@ -1771,6 +1800,7 @@ fn receive_bands(
     height: u32,
     depth: u32,
     rule: craft_scan::bw::PageRule,
+    crop: Option<VerifiedCrop>,
     limit: usize,
     pages_requested: usize,
     progress: Option<craft_scan::ProgressToken>,
@@ -1789,6 +1819,7 @@ fn receive_bands(
         pages: Vec::new(),
         limit,
         rule,
+        crop,
         error: None,
         progress,
         expected_bytes,

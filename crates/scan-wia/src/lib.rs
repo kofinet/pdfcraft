@@ -22,6 +22,8 @@ pub mod rules;
 mod backend;
 #[cfg(windows)]
 mod ffi;
+#[cfg(any(windows, test))]
+mod frame;
 #[cfg(windows)]
 mod sinks;
 
