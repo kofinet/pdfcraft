@@ -121,6 +121,9 @@ fn dialogs(app: &mut PdfCraftApp, ctx: &egui::Context) {
     if app.dialog != Some(Dialog::FieldTable) {
         app.field_table_draft = None;
     }
+    if app.dialog != Some(Dialog::Scanner) {
+        app.scan.draft.release_preview_texture();
+    }
     if !matches!(app.dialog, Some(Dialog::Properties(_))) {
         app.discard_properties();
     }
@@ -1899,6 +1902,7 @@ fn finish_scan(app: &mut PdfCraftApp, dialog: Dialog, modal_closed: bool, req: &
     if matches!(
         req.scan_click,
         crate::scan_ui::ScanClick::Preview
+            | crate::scan_ui::ScanClick::AutoDetectSize
             | crate::scan_ui::ScanClick::Create
             | crate::scan_ui::ScanClick::Insert
             | crate::scan_ui::ScanClick::ReverseSides

@@ -29,6 +29,7 @@ pub enum ScanClick {
     /// Stop an in-flight transfer without closing the dialog.
     Stop,
     Preview,
+    AutoDetectSize,
     Create,
     Insert,
     /// Second pass of manual duplex: reverse sides after the stack was flipped.
@@ -37,12 +38,60 @@ pub enum ScanClick {
     MoreFronts,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct PreviewImage {
     pub width: u32,
     pub height: u32,
     pub dpi: u32,
+    pub dpi_y: u32,
     pub rgba: Vec<u8>,
+    texture: Option<egui::TextureHandle>,
+}
+
+impl std::fmt::Debug for PreviewImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreviewImage")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("dpi", &self.dpi)
+            .field("dpi_y", &self.dpi_y)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PreviewImage {
+    fn new(width: u32, height: u32, (dpi, dpi_y): (u32, u32), rgba: Vec<u8>) -> Self {
+        let dpi = dpi.max(1);
+        let dpi_y = if dpi_y == 0 { dpi } else { dpi_y };
+        Self { width, height, dpi, dpi_y, rgba, texture: None }
+    }
+
+    /// Use the physical aspect ratio without enlarging either raster axis.
+    fn display_size(&self) -> Vec2 {
+        let reference = self.dpi.min(self.dpi_y) as f32;
+        let native = Vec2::new(self.width.max(1) as f32 * (reference / self.dpi as f32), self.height.max(1) as f32 * (reference / self.dpi_y as f32));
+        let max = Vec2::new(360.0, 420.0);
+        native * (max.x / native.x).min(max.y / native.y).min(1.0)
+    }
+
+    /// Upload lazily on the UI thread and keep the handle for as long as this preview is visible.
+    fn texture_id(&mut self, ctx: &egui::Context) -> Option<egui::TextureId> {
+        if let Some(texture) = &self.texture {
+            return Some(texture.id());
+        }
+        let size = [self.width as usize, self.height as usize];
+        let max_side = ctx.input(|input| input.max_texture_side);
+        if size.iter().any(|side| *side == 0 || *side > max_side)
+            || size[0].checked_mul(size[1]).and_then(|pixels| pixels.checked_mul(4)) != Some(self.rgba.len())
+        {
+            return None;
+        }
+        let image = egui::ColorImage::from_rgba_unmultiplied(size, &self.rgba);
+        let texture = ctx.load_texture("pdfcraft-scan-preview", image, egui::TextureOptions::LINEAR);
+        let id = texture.id();
+        self.texture = Some(texture);
+        Some(id)
+    }
 }
 
 /// Choices the dialog keeps. Auto (feeder if a sheet is waiting, else the bed) is the default.
@@ -84,6 +133,8 @@ pub struct ScanDraft {
     /// Drag rectangle in preview pixels. The far edge is exclusive. `None` is the full area.
     pub selection: Option<(u32, u32, u32, u32)>,
     anchor: Option<(u32, u32)>,
+    size_detection: Option<SizeDetection>,
+    paper_crop: Option<PaperCrop>,
     pub error: Option<String>,
     snapped_device: String,
     snapped_source: Source,
@@ -126,6 +177,8 @@ impl Default for ScanDraft {
             preview: None,
             selection: None,
             anchor: None,
+            size_detection: None,
+            paper_crop: None,
             error: None,
             snapped_device: String::new(),
             snapped_source: Source::Auto,
@@ -174,10 +227,19 @@ impl ScanDraft {
         self.clear_region();
     }
 
+    /// Free the GPU image while the dialog is hidden. The draft keeps the preview and its selection for reopening.
+    pub(crate) fn release_preview_texture(&mut self) {
+        if let Some(preview) = &mut self.preview {
+            preview.texture = None;
+        }
+    }
+
     /// Drop the drag and the inch fields. The preview stays; the next scan covers the whole area.
     pub fn clear_region(&mut self) {
         self.selection = None;
         self.anchor = None;
+        self.size_detection = None;
+        self.paper_crop = None;
         self.left_in = 0.0;
         self.top_in = 0.0;
         self.width_in = 0.0;
@@ -230,7 +292,10 @@ impl ScanDraft {
     /// An empty selection is the full area.
     pub fn region(&self) -> Option<Region> {
         if let (Some(preview), Some((x0, y0, x1, y1))) = (&self.preview, self.selection) {
-            return region_from_preview(x0, y0, x1, y1, preview.dpi).ok().flatten();
+            // Read each axis separately so the shared helper keeps its outward rounding on both.
+            let horizontal = region_from_preview(x0, 0, x1, 1, preview.dpi).ok().flatten()?;
+            let vertical = region_from_preview(0, y0, 1, y1, preview.dpi_y).ok().flatten()?;
+            return Some(Region { top: vertical.top, height: vertical.height, ..horizontal });
         }
         if self.width_in <= 0.0 || self.height_in <= 0.0 {
             return None;
@@ -241,6 +306,8 @@ impl ScanDraft {
     /// Keep a drag as the selection (ignoring one under 2 pixels either way) and copy its region into the inch
     /// fields; with no selection the fields are cleared.
     fn remember_selection(&mut self, selection: Option<(u32, u32, u32, u32)>) {
+        self.size_detection = None;
+        self.paper_crop = None;
         self.selection = selection.filter(|(x0, y0, x1, y1)| x1.saturating_sub(*x0) >= 2 && y1.saturating_sub(*y0) >= 2);
         if let Some(region) = self.region() {
             self.left_in = f64::from(region.left) / 1000.0;
@@ -252,6 +319,122 @@ impl ScanDraft {
             self.top_in = 0.0;
             self.width_in = 0.0;
             self.height_in = 0.0;
+        }
+    }
+
+    /// Apply a preset at the current origin, moving it just far enough to fit on the bed.
+    fn apply_paper_size(&mut self, paper: PaperCrop, (bed_width, bed_height): (u32, u32)) {
+        let (width, height) = paper.extent_mils();
+        let (Some(max_left), Some(max_top)) = (bed_width.checked_sub(width), bed_height.checked_sub(height)) else { return };
+        let (left, top) = self.region().map_or((0, 0), |r| (r.left.min(max_left), r.top.min(max_top)));
+        self.clear_region();
+        self.left_in = f64::from(left) / 1000.0;
+        self.top_in = f64::from(top) / 1000.0;
+        self.width_in = f64::from(width) / 1000.0;
+        self.height_in = f64::from(height) / 1000.0;
+        self.paper_crop = Some(paper);
+    }
+
+    fn apply_detected_size(&mut self, bounds: Option<(u32, u32, u32, u32)>, bed: Option<(u32, u32)>) {
+        if let Some(bounds) = bounds {
+            self.remember_selection(Some(bounds));
+        }
+        self.size_detection = Some(match self.region().filter(|_| self.selection.is_some()) {
+            Some(region) => match bed.and_then(|bed| PaperCrop::suggest(region, bed).map(|paper| (bed, paper))) {
+                Some((bed, paper)) => {
+                    self.apply_paper_size(paper, bed);
+                    SizeDetection::SuggestedPaper(paper)
+                }
+                None => SizeDetection::Suggested,
+            },
+            None => SizeDetection::Uncertain,
+        });
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SizeDetection {
+    Suggested,
+    SuggestedPaper(PaperCrop),
+    Uncertain,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaperCrop {
+    A4,
+    Letter,
+    A3,
+}
+
+impl PaperCrop {
+    const STANDARD: [Self; 3] = [Self::A4, Self::Letter, Self::A3];
+
+    fn fits(self, bed: (u32, u32)) -> bool {
+        let (width, height) = self.extent_mils();
+        width <= bed.0 && height <= bed.1
+    }
+
+    /// A detected sheet at the bed origin may be slightly short on both axes because of
+    /// clipping or padding in the preview. Expand only to an unambiguous nearby standard.
+    fn suggest(region: Region, bed: (u32, u32)) -> Option<Self> {
+        const MAX_SHORTFALL_MILS: u32 = 150;
+        if region.left != 0 || region.top != 0 {
+            return None;
+        }
+        let shortfall = |observed, standard: u32| standard.checked_sub(observed).is_some_and(|d| (1..=MAX_SHORTFALL_MILS).contains(&d));
+        let mut candidates = Self::STANDARD.into_iter().filter(|paper| {
+            let (width, height) = paper.extent_mils();
+            paper.fits(bed) && shortfall(region.width, width) && shortfall(region.height, height)
+        });
+        let paper = candidates.next()?;
+        candidates.next().is_none().then_some(paper)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::A4 => tl!("A4"),
+            Self::Letter => tl!("Letter"),
+            Self::A3 => tl!("A3"),
+        }
+    }
+
+    /// The scanner takes extents in whole thousandths of an inch.
+    fn extent_mils(self) -> (u32, u32) {
+        match self {
+            Self::A4 => (8267, 11692),
+            Self::Letter => (8500, 11000),
+            Self::A3 => (11692, 16535),
+        }
+    }
+
+    /// PDF dimensions keep the standard measurement without scanner-window rounding.
+    fn extent_points(self) -> (f64, f64) {
+        const PT_PER_MM: f64 = 72.0 / 25.4;
+        match self {
+            Self::A4 => (210.0 * PT_PER_MM, 297.0 * PT_PER_MM),
+            Self::Letter => (612.0, 792.0),
+            Self::A3 => (297.0 * PT_PER_MM, 420.0 * PT_PER_MM),
+        }
+    }
+
+    /// Some WSD feeder BMPs tag 300 dpi pixels with the screen density. Check both
+    /// raster dimensions against the requested sheet, allowing for feeder margins.
+    fn feeder_density(self, page: &Page, requested: (u32, u32)) -> (u32, u32) {
+        let delivered = (page.dpi, page.dpi_y);
+        let near = |pixels: u32, mils, dpi| {
+            let expected = scan::pixels_for(mils, dpi);
+            expected > 0 && pixels <= expected && expected - pixels <= expected / 20
+        };
+        let (width, height) = self.extent_mils();
+        if page.format == "bmp"
+            && delivered == (96, 96)
+            && page.requested_dpi == requested.0
+            && near(page.width, width, requested.0)
+            && near(page.height, height, requested.1)
+        {
+            requested
+        } else {
+            delivered
         }
     }
 }
@@ -616,7 +799,30 @@ fn follow_capabilities(app: &mut PdfCraftApp) {
     if app.scan.draft.source != before {
         app.scan.advanced = None;
     }
-    let choices = source_choices(&scanner, effective_source(&app.scan.draft, &scanner));
+    let resolved = effective_source(&app.scan.draft, &scanner);
+    let choices = source_choices(&scanner, resolved);
+    let draft = &mut app.scan.draft;
+    let preferred = resolved == Source::Feeder && app.scan.color_a4_feeders.contains(scanner.port.as_ref().unwrap_or(&scanner.id));
+    if preferred && (draft.snapped_device != scanner.id || draft.snapped_source != draft.source || draft.snapped_resolved != resolved) {
+        draft.apply_color_document(&choices);
+        if choices.page_sizes.contains(&PageSize::A4) {
+            draft.page_size = Some(PageSize::A4);
+            draft.page_length = shared::PageLength::MatchSize;
+        }
+        draft.pages = 0;
+        draft.duplex = false;
+        draft.manual_duplex = false;
+        draft.pages_per_file = 0;
+        draft.dpi_y = None;
+        app.scan.feeder_defaults_active = true;
+    } else if !preferred && app.scan.feeder_defaults_active {
+        draft.color = Color::Gray;
+        draft.dpi = 300;
+        draft.page_size = None;
+        draft.page_length = shared::PageLength::Driver;
+        draft.intent = None;
+        app.scan.feeder_defaults_active = false;
+    }
     snap_choices(&mut app.scan.draft, &scanner, &choices);
 }
 
@@ -687,7 +893,9 @@ fn devices_block(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens, busy: boo
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ScanKind {
-    Preview,
+    Preview {
+        detect_size: bool,
+    },
     Create,
     Insert(DocId),
     /// Reverse-side pass; fronts are already held in [`ScanUi::duplex`].
@@ -726,6 +934,10 @@ struct JobSlot {
 
 pub struct ScanJob {
     kind: ScanKind,
+    /// An explicitly sized WSD feeder pass, including the two requested resolutions.
+    feeder_sheet: Option<(PaperCrop, (u32, u32))>,
+    /// The explicit paper crop of this pass, captured before its pages stream into the document.
+    paper_crop: Option<PaperCrop>,
     /// Document Create opened from the first finished page.
     create_doc: Option<DocId>,
     /// Pages already in [`Self::create_doc`] when splitting Create into multiple files.
@@ -767,6 +979,8 @@ struct AdvancedEdit {
 
 #[derive(Default)]
 pub struct ScanUi {
+    pub(crate) color_a4_feeders: std::collections::BTreeSet<String>,
+    feeder_defaults_active: bool,
     pub draft: ScanDraft,
     pub devices: Devices,
     pub job: Option<ScanJob>,
@@ -1208,6 +1422,23 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> Scan
             source_notes(ui, &app.scan.draft, t, scanner);
             let effective = effective_source(&app.scan.draft, scanner);
             handling_notes(ui, &mut app.scan.draft, t, scanner, effective, busy);
+            if effective == Source::Feeder
+                && scanner
+                    .feeder_choices
+                    .as_ref()
+                    .is_some_and(|choices| choices.colors.contains(&Color::Rgb) && choices.page_sizes.contains(&PageSize::A4))
+            {
+                let key = scanner.port.as_ref().unwrap_or(&scanner.id);
+                let mut on = app.scan.color_a4_feeders.contains(key);
+                if ui.add_enabled(!busy, crate::widgets::checkbox(&mut on, tl!("Default to color A4 for this feeder"))).changed() {
+                    if on {
+                        app.scan.color_a4_feeders.insert(key.clone());
+                    } else {
+                        app.scan.color_a4_feeders.remove(key);
+                    }
+                    app.scan.draft.snapped_device.clear();
+                }
+            }
             ui.add_space(4.0);
             if ui.add_enabled(!busy, egui::Button::new(tl!("Advanced…"))).clicked() {
                 let mut draft = app.scan.draft.clone();
@@ -1262,7 +1493,33 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> Scan
     let handling_blocks = selected_scanner.as_ref().and_then(|scanner| scanner.handling_status.acquire_block_reason()).is_some();
     let checking = app.scan.devices.checking();
     let awaiting_flip = app.scan.duplex.is_some();
+    let can_preview = !busy && !checking && !uses_feeder && !awaiting_flip && !handling_blocks;
     if !awaiting_flip {
+        ui.horizontal_wrapped(|ui| {
+            let detect = ui.add_enabled(can_preview && selected_scanner.is_some(), egui::Button::new(tl!("Auto-detect page size")));
+            let detect = if uses_feeder {
+                detect.on_disabled_hover_text(tl!("Preview uses the bed. Switch the source to Bed, or scan without a preview."))
+            } else {
+                detect.on_hover_text(tl!("Scan a low-resolution preview to suggest a crop. You can adjust it before scanning."))
+            };
+            if detect.clicked() {
+                click = ScanClick::AutoDetectSize;
+            }
+            if !uses_feeder && let Some(bed) = selected_scanner.as_ref().and_then(|scanner| scanner.bed) {
+                paper_size_menu(ui, &mut app.scan.draft, bed, !busy && !checking);
+            }
+        });
+        if let Some(result) = app.scan.draft.size_detection {
+            match result {
+                SizeDetection::Suggested => ui.label(tl!("Suggested crop. Adjust it on the preview or in the inch fields.")),
+                SizeDetection::SuggestedPaper(paper) => ui.label(crate::i18n::fmt(
+                    tl!("Suggested {paper} crop. Adjust it on the preview or in the inch fields."),
+                    &[("paper", paper.label())],
+                )),
+                SizeDetection::Uncertain => ui.label(tl!("Page edges were unclear. Set the crop manually.")),
+            };
+        }
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
             let mut multi = app.scan.draft.pages_per_file > 0;
             if ui.add_enabled(!busy, crate::widgets::checkbox(&mut multi, tl!("Multiple files"))).changed() {
@@ -1310,11 +1567,7 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> Scan
             }
             // Preview frames a region on the bed. The feeder would pull a sheet and still not
             // show where the next page lands, so the button stays off for that source.
-            let mut preview = ui
-                .add_enabled_ui(!busy && !checking && !uses_feeder && !awaiting_flip && !handling_blocks, |ui| {
-                    widgets::pill_button(ui, tl!("Preview"), false)
-                })
-                .inner;
+            let mut preview = ui.add_enabled_ui(can_preview, |ui| widgets::pill_button(ui, tl!("Preview"), false)).inner;
             if uses_feeder {
                 preview = preview.on_disabled_hover_text(tl!("Preview uses the bed. Switch the source to Bed, or scan without a preview."));
             }
@@ -1682,12 +1935,30 @@ fn span_slider(ui: &mut egui::Ui, span: ValueSpan, slot: &mut Option<i32>, busy:
     });
 }
 
+/// Standard portrait crops that fit the flatbed. They set the region without changing driver page size.
+fn paper_size_menu(ui: &mut egui::Ui, draft: &mut ScanDraft, bed: (u32, u32), enabled: bool) {
+    let supported = PaperCrop::STANDARD.into_iter().filter(|paper| paper.fits(bed));
+    if supported.clone().next().is_none() {
+        return;
+    }
+    ui.add_enabled_ui(enabled, |ui| {
+        craft_ui::ComboBox::from_id_salt("scan-paper-crop").selected_text(tl!("Paper size…")).show_ui(ui, |ui| {
+            for paper in supported {
+                if ui.selectable_label(draft.paper_crop == Some(paper), paper.label()).clicked() {
+                    draft.apply_paper_size(paper, bed);
+                    ui.close();
+                }
+            }
+        });
+    });
+}
+
 /// The preview and the region fields. With the feeder there is no preview to drag on, so only the inch fields
 /// apply.
 fn preview_block(ui: &mut egui::Ui, draft: &mut ScanDraft, t: &Tokens, busy: bool, feeder: bool) {
     if feeder {
         ui.label(
-            egui::RichText::new(tl!("Preview is for the bed. Set a region in inches below, or leave it empty for the whole sheet."))
+            egui::RichText::new(tl!("The feeder advances the sheet. To preview and crop, place the page on the glass and select Bed."))
                 .small()
                 .color(t.text_muted),
         );
@@ -1696,15 +1967,20 @@ fn preview_block(ui: &mut egui::Ui, draft: &mut ScanDraft, t: &Tokens, busy: boo
             egui::RichText::new(tl!("Drag on the preview to choose a region. An empty selection scans the whole area.")).small().color(t.text_muted),
         );
     }
-    if let Some(preview) = draft.preview.clone() {
-        paint_preview(ui, draft, t, &preview, busy);
-    }
+    paint_preview(ui, draft, t, busy);
     ui.label(egui::RichText::new(tl!("Region in inches. Leave the width or the height at zero to scan the whole area.")).small().color(t.text_muted));
     ui.horizontal(|ui| {
-        inch_field(ui, tl!("Left"), &mut draft.left_in, &mut draft.selection, busy);
-        inch_field(ui, tl!("Top"), &mut draft.top_in, &mut draft.selection, busy);
-        inch_field(ui, tl!("Width"), &mut draft.width_in, &mut draft.selection, busy);
-        inch_field(ui, tl!("Height"), &mut draft.height_in, &mut draft.selection, busy);
+        let edited = [
+            inch_field(ui, tl!("Left"), &mut draft.left_in, busy),
+            inch_field(ui, tl!("Top"), &mut draft.top_in, busy),
+            inch_field(ui, tl!("Width"), &mut draft.width_in, busy),
+            inch_field(ui, tl!("Height"), &mut draft.height_in, busy),
+        ];
+        if edited.contains(&true) {
+            draft.selection = None;
+            draft.size_detection = None;
+            draft.paper_crop = None;
+        }
         let has_region = draft.selection.is_some() || (draft.width_in > 0.0 && draft.height_in > 0.0);
         if ui.add_enabled(!busy && has_region, egui::Button::new(tl!("Clear region"))).clicked() {
             draft.clear_region();
@@ -1713,44 +1989,38 @@ fn preview_block(ui: &mut egui::Ui, draft: &mut ScanDraft, t: &Tokens, busy: boo
 }
 
 /// One region field in inches (0 to 30). Editing it discards a region that was dragged.
-fn inch_field(ui: &mut egui::Ui, label: &str, value: &mut f64, selection: &mut Option<(u32, u32, u32, u32)>, busy: bool) {
+fn inch_field(ui: &mut egui::Ui, label: &str, value: &mut f64, busy: bool) -> bool {
     ui.label(label);
-    let response = ui.add_enabled(!busy, egui::DragValue::new(value).range(0.0..=30.0).speed(0.01).suffix(" in"));
-    if response.changed() {
-        *selection = None;
-    }
+    ui.add_enabled(!busy, egui::DragValue::new(value).range(0.0..=30.0).speed(0.01).suffix(" in")).changed()
 }
 
 /// Draw the preview scaled to fit, let a drag select a region of it (not while busy) and outline the current
 /// region.
-fn paint_preview(ui: &mut egui::Ui, draft: &mut ScanDraft, t: &Tokens, preview: &PreviewImage, busy: bool) {
-    let max = Vec2::new(360.0, 420.0);
-    let native = Vec2::new(preview.width.max(1) as f32, preview.height.max(1) as f32);
-    let scale = (max.x / native.x).min(max.y / native.y).min(1.0);
-    let size = native * scale;
+fn paint_preview(ui: &mut egui::Ui, draft: &mut ScanDraft, t: &Tokens, busy: bool) {
+    let Some(preview) = &mut draft.preview else { return };
+    let (width, height) = (preview.width, preview.height);
+    let size = preview.display_size();
     let sense = if busy { Sense::hover() } else { Sense::drag() };
     let (response, painter) = ui.allocate_painter(size, sense);
-    if preview.rgba.len() == preview.width as usize * preview.height as usize * 4 {
-        let image = egui::ColorImage::from_rgba_unmultiplied([preview.width as usize, preview.height as usize], &preview.rgba);
-        let texture = ui.ctx().load_texture("pdfcraft-scan-preview", image, egui::TextureOptions::LINEAR);
-        painter.image(texture.id(), response.rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+    if let Some(texture) = preview.texture_id(ui.ctx()) {
+        painter.image(texture, response.rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
     }
     if !busy && let Some(pointer) = response.interact_pointer_pos() {
-        let pixel = pixel_at(response.rect, preview.width, preview.height, pointer);
+        let pixel = pixel_at(response.rect, width, height, pointer);
         if response.drag_started() {
             draft.anchor = Some(pixel);
         }
         if response.dragged()
             && let Some(anchor) = draft.anchor
         {
-            draft.remember_selection(Some(pixel_rect(anchor, pixel, preview.width, preview.height)));
+            draft.remember_selection(Some(pixel_rect(anchor, pixel, width, height)));
         }
     }
     if response.drag_stopped() {
         draft.anchor = None;
     }
-    if let Some(sel) = overlay(draft, preview) {
-        let rect = widget_rect(response.rect, preview.width, preview.height, sel);
+    if let Some(sel) = overlay(draft) {
+        let rect = widget_rect(response.rect, width, height, sel);
         painter.rect_stroke(rect, egui::CornerRadius::ZERO, egui::Stroke::new(1.5, t.accent), egui::StrokeKind::Middle);
     }
 }
@@ -1809,13 +2079,17 @@ fn size_line(draft: &ScanDraft, scanner: &Scanner) -> String {
 
 /// The region to outline on the preview in preview pixels: the drag, or else the inch fields converted at the
 /// preview's resolution.
-fn overlay(draft: &ScanDraft, preview: &PreviewImage) -> Option<(u32, u32, u32, u32)> {
+fn overlay(draft: &ScanDraft) -> Option<(u32, u32, u32, u32)> {
     if let Some(selection) = draft.selection {
         return Some(selection);
     }
     let region = draft.region()?;
-    let px = region_pixels(region, preview.dpi).ok()?;
-    Some((px.x, px.y, px.x.saturating_add(px.width).min(preview.width), px.y.saturating_add(px.height).min(preview.height)))
+    let preview = draft.preview.as_ref()?;
+    let x = scan::pixels_for(region.left, preview.dpi);
+    let y = scan::pixels_for(region.top, preview.dpi_y);
+    let width = scan::pixels_for(region.width, preview.dpi);
+    let height = scan::pixels_for(region.height, preview.dpi_y);
+    (width > 0 && height > 0).then_some((x, y, x.saturating_add(width).min(preview.width), y.saturating_add(height).min(preview.height)))
 }
 
 /// The preview pixel under a pointer position, clamped to the image.
@@ -1823,10 +2097,10 @@ fn pixel_at(rect: Rect, width: u32, height: u32, pos: Pos2) -> (u32, u32) {
     if width == 0 || height == 0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
         return (0, 0);
     }
-    let x = ((pos.x - rect.min.x) / rect.width()).clamp(0.0, 0.999);
-    let y = ((pos.y - rect.min.y) / rect.height()).clamp(0.0, 0.999);
-    let px = (x * width as f32) as u32;
-    let py = (y * height as f32) as u32;
+    let x = ((pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
+    let y = ((pos.y - rect.min.y) / rect.height()).clamp(0.0, 1.0);
+    let px = (f64::from(x) * f64::from(width)) as u32;
+    let py = (f64::from(y) * f64::from(height)) as u32;
     (px.min(width - 1), py.min(height - 1))
 }
 
@@ -2339,8 +2613,21 @@ impl PdfCraftApp {
         live: &ProgressToken,
     ) -> Option<ScanSettings> {
         let mut settings = match click {
-            ScanClick::Preview => {
+            ScanClick::Preview | ScanClick::AutoDetectSize => {
                 let mut settings = preview_settings(&self.scan.draft, scanner);
+                if click == ScanClick::AutoDetectSize {
+                    // Keep faint sheet shadows even when the final scan uses a binary threshold.
+                    let modes = &source_choices(scanner, Source::Glass).colors;
+                    if modes.contains(&Color::Rgb) || modes.contains(&Color::Gray) {
+                        settings.color = if modes.contains(&Color::Rgb) { Color::Rgb } else { Color::Gray };
+                        settings.threshold = None;
+                        if settings.intent != Some(Intent::BestPreview) {
+                            settings.intent = None;
+                        }
+                    }
+                    // WIA can retain a prior crop. A known bed size lets us start at the glass origin.
+                    settings.region = scanner.bed.filter(|&(w, h)| w > 0 && h > 0).map(|(width, height)| Region { left: 0, top: 0, width, height });
+                }
                 settings.cancel = Some(cancel.clone());
                 settings.progress = Some(live.clone());
                 settings
@@ -2422,7 +2709,7 @@ impl PdfCraftApp {
     /// Where the pages of the button pressed go; `None` when that document is gone.
     fn scan_kind(&mut self, click: ScanClick, resume: Option<&Resume>) -> Option<ScanKind> {
         let kind = match click {
-            ScanClick::Preview => ScanKind::Preview,
+            ScanClick::Preview | ScanClick::AutoDetectSize => ScanKind::Preview { detect_size: click == ScanClick::AutoDetectSize },
             ScanClick::Create => ScanKind::Create,
             ScanClick::Insert => match resume.map(|r| r.scan_kind) {
                 Some(ScanKind::Insert(id)) => {
@@ -2475,7 +2762,7 @@ impl PdfCraftApp {
             self.scan.draft.error = Some(message.to_string());
             return false;
         };
-        if matches!(click, ScanClick::Preview) && effective_source(&self.scan.draft, &scanner) == Source::Feeder {
+        if matches!(click, ScanClick::Preview | ScanClick::AutoDetectSize) && effective_source(&self.scan.draft, &scanner) == Source::Feeder {
             self.scan.draft.error = Some(tl!("Preview uses the bed. Switch the source to Bed, or scan without a preview.").to_string());
             return false;
         }
@@ -2493,7 +2780,7 @@ impl PdfCraftApp {
             && matches!(kind, ScanKind::Create | ScanKind::Insert(_))
             && matches!(duplex_source, Source::Feeder | Source::Glass);
         let expected = match kind {
-            ScanKind::Preview => Some(1),
+            ScanKind::Preview { .. } => Some(1),
             ScanKind::ReverseSides => Some(settings.pages.max(1)),
             ScanKind::Create | ScanKind::Insert(_) if settings.pages > 0 => Some(settings.pages),
             ScanKind::Create | ScanKind::Insert(_) if duplex_first_pass && duplex_source == Source::Glass => Some(1),
@@ -2501,6 +2788,21 @@ impl PdfCraftApp {
         };
         self.scan.draft.error = None;
         let hardware_duplex = settings.duplex;
+        let feeder_sheet = if duplex_source == Source::Feeder
+            && scanner.connection == Connection::Wsd
+            && settings.page_length == scan::PageLength::Size
+            && settings.region.is_none()
+            && !matches!(settings.rotation, Some(Rotation::Landscape | Rotation::Left))
+        {
+            settings.page_size.and_then(|size| size.extent_mils()).and_then(|extent| {
+                PaperCrop::STANDARD
+                    .into_iter()
+                    .find(|paper| paper.extent_mils() == extent)
+                    .map(|paper| (paper, (settings.dpi, settings.dpi_y.unwrap_or(settings.dpi))))
+            })
+        } else {
+            None
+        };
         let slot = Arc::new(Mutex::new(JobSlot { result: None, error_kind: None }));
         let progress = Arc::clone(&slot);
         // acquire lights the lamp or pulls a sheet. It never runs on this thread.
@@ -2530,7 +2832,7 @@ impl PdfCraftApp {
         let carried = resume.as_ref().map_or(0, |r| r.carried);
         let expected_total = match (kind, expected) {
             _ if hardware_duplex => None,
-            (ScanKind::Preview, _) => None,
+            (ScanKind::Preview { .. }, _) => None,
             (_, Some(leg)) => Some(carried.saturating_add(leg)),
             (_, None) => None,
         };
@@ -2554,7 +2856,7 @@ impl PdfCraftApp {
             let target = match kind {
                 ScanKind::Insert(id) => insert_cursor.map(|at| (id, at)),
                 ScanKind::Create => create_doc.map(|id| (id, self.session.get(id).map_or(0, |doc| doc.info.pages.len()))),
-                ScanKind::Preview | ScanKind::ReverseSides => None,
+                ScanKind::Preview { .. } | ScanKind::ReverseSides => None,
             };
             if let Some((id, at)) = target
                 && let Some(view) = self.views.iter_mut().find(|view| view.id == id)
@@ -2572,6 +2874,8 @@ impl PdfCraftApp {
         }
         self.scan.job = Some(ScanJob {
             kind,
+            feeder_sheet,
+            paper_crop: self.scan.draft.paper_crop,
             create_doc,
             pages_in_create,
             create_file_index,
@@ -2618,7 +2922,7 @@ impl PdfCraftApp {
         drop(slot);
 
         // Preview waits for the full transfer; other kinds apply each finished page now.
-        if !matches!(kind, ScanKind::Preview) {
+        if !matches!(kind, ScanKind::Preview { .. }) {
             let pages = live.take_pages();
             if !pages.is_empty() {
                 self.apply_scanned_pages(kind, pages);
@@ -2649,9 +2953,11 @@ impl PdfCraftApp {
 
         self.clear_job_progress(crate::widgets::ProgressOwner::Scan);
         match (kind, result) {
-            (ScanKind::Preview, Ok(pages)) => {
-                self.scan.job = None;
-                self.take_preview(pages);
+            (ScanKind::Preview { detect_size }, Ok(pages)) => {
+                let cancelled = self.scan.job.take().is_some_and(|job| job.cancel.is_requested());
+                if !detect_size || !cancelled {
+                    self.take_preview(pages, detect_size);
+                }
             }
             (ScanKind::Create | ScanKind::Insert(_), Ok(_)) => {
                 let rest = live.take_pages();
@@ -2680,7 +2986,7 @@ impl PdfCraftApp {
                 self.scan.job = None;
                 self.finish_manual_duplex();
             }
-            (ScanKind::Preview, Err(error)) => {
+            (ScanKind::Preview { .. }, Err(error)) => {
                 self.scan.job = None;
                 self.scan.draft.error = Some(error.clone());
                 if self.dialog != Some(crate::Dialog::Scanner) {
@@ -2802,7 +3108,7 @@ impl PdfCraftApp {
                 ScanKind::Insert(doc) => doc == id,
                 ScanKind::Create => job.create_doc == Some(id),
                 ScanKind::ReverseSides => duplex_here,
-                ScanKind::Preview => false,
+                ScanKind::Preview { .. } => false,
             };
             if into_it {
                 job.cancel.request();
@@ -2833,6 +3139,7 @@ impl PdfCraftApp {
     /// ticked) are finished, so the offer does not come back the next time the dialog opens. A requested manual
     /// duplex keeps waiting: the person may have closed the dialog to turn the stack over.
     pub(crate) fn scan_dialog_closed(&mut self) {
+        self.scan.draft.release_preview_texture();
         if self.scan.job.is_none() && self.scan.duplex.is_some_and(|pending| !pending.requested) {
             self.cancel_reverse_sides();
         }
@@ -2913,7 +3220,7 @@ impl PdfCraftApp {
                 self.insert_scanned_pdf(id, &pages);
                 self.note_fronts(kind, Some(id), first_hint, count);
             }
-            ScanKind::Preview | ScanKind::ReverseSides => {}
+            ScanKind::Preview { .. } | ScanKind::ReverseSides => {}
         }
     }
 
@@ -3101,7 +3408,7 @@ impl PdfCraftApp {
                 }
             }
             ScanKind::Insert(_) => self.notify_tr("Inserted scanned pages"),
-            ScanKind::Preview | ScanKind::ReverseSides => {}
+            ScanKind::Preview { .. } | ScanKind::ReverseSides => {}
         }
         // The length is only worth a word when something other than the driver decided it.
         if matches!(kind, ScanKind::Create | ScanKind::Insert(_))
@@ -3114,34 +3421,49 @@ impl PdfCraftApp {
     }
 
     /// Show the first page of a preview scan. A page that cannot be decoded sets an error instead.
-    fn take_preview(&mut self, pages: Vec<Page>) {
+    fn take_preview(&mut self, pages: Vec<Page>, detect_size: bool) {
         let Some(page) = pages.into_iter().next() else {
             self.scan.draft.error = Some(tl!("The preview could not be shown.").to_string());
             return;
         };
         match bmp_rgba(&page.bytes) {
             Some((width, height, rgba)) => {
-                self.scan.draft.selection = None;
-                self.scan.draft.anchor = None;
-                self.scan.draft.preview = Some(PreviewImage { width, height, dpi: page.dpi.max(1), rgba });
-                self.scan.draft.error = None;
+                let bounds = detect_size.then(|| crate::scan_page_edges::detect_page_bounds(width, height, &rgba)).flatten();
+                let bed = bounds.and_then(|_| self.scan.devices.scanner_selected(&self.scan.draft.device)?.bed);
+                let draft = &mut self.scan.draft;
+                if matches!(draft.size_detection, Some(SizeDetection::Suggested | SizeDetection::SuggestedPaper(_))) {
+                    draft.clear_region();
+                } else {
+                    draft.selection = None;
+                    draft.anchor = None;
+                    draft.size_detection = None;
+                }
+                draft.preview = Some(PreviewImage::new(width, height, (page.dpi, page.dpi_y), rgba));
+                if detect_size {
+                    draft.apply_detected_size(bounds, bed);
+                }
+                draft.error = None;
             }
             None => self.scan.draft.error = Some(tl!("The preview could not be shown.").to_string()),
         }
     }
 
-    /// Build a PDF from the scanned pages, sized by the first page's resolution. No pages is an error.
+    /// Build a PDF using each scanned page's delivered horizontal and vertical resolution.
     fn scanned_pdf(&self, pages: &[Page]) -> Result<Vec<u8>, String> {
-        let Some(first) = pages.first() else {
+        if pages.is_empty() {
             return Err(tl!("The scan produced no pages.").to_string());
-        };
-        let images =
-            pages.iter().enumerate().map(|(index, page)| (format!("scan-{}.{}", index + 1, page.format), page.bytes.clone())).collect::<Vec<_>>();
-        let pdf = self
-            .session
-            .create_from_images_with_resolution(&images, pdfcraft_engine::ImageResolution::Dpi(f64::from(first.dpi)))
-            .map_err(|error| error.to_string())?;
-        Ok(pdf.as_ref().clone())
+        }
+        let sheet = self.scan.job.as_ref().filter(|job| job.source == Source::Glass).and_then(|job| job.paper_crop).map(PaperCrop::extent_points);
+        let feeder = self.scan.job.as_ref().and_then(|job| job.feeder_sheet);
+        let images = pages.iter().enumerate().map(|(index, page)| {
+            let (dpi, sheet) = if let Some((paper, dpi)) = feeder {
+                (paper.feeder_density(page, dpi), Some(paper.extent_points()))
+            } else {
+                ((page.dpi, page.dpi_y), sheet)
+            };
+            (format!("scan-{}.{}", index + 1, page.format), page.bytes.as_slice(), dpi, sheet)
+        });
+        self.session.create_from_images_at_page_dpi_with_sheet(images).map(Arc::unwrap_or_clone).map_err(|error| error.to_string())
     }
 
     /// Open the scanned pages as a new document called `name`, closing the scanner dialog; failures are shown in
@@ -3578,7 +3900,7 @@ mod tests {
     fn switching_source_clears_the_preview_and_the_region() {
         let mut draft = ScanDraft::default();
         assert_eq!(draft.source, Source::Auto);
-        draft.preview = Some(PreviewImage { width: 200, height: 100, dpi: 100, rgba: Vec::new() });
+        draft.preview = Some(PreviewImage::new(200, 100, (100, 100), Vec::new()));
         draft.selection = Some((0, 0, 200, 100));
         assert!(draft.region().is_some_and(|region| region.left == 0 && region.top == 0 && region.width >= 2000 && region.height >= 1000));
         draft.set_source(Source::Feeder);
@@ -3764,6 +4086,207 @@ mod tests {
         }
     }
 
+    #[test]
+    fn sized_feeder_pages_use_scan_density_only_when_the_raster_matches() {
+        let mut page = tiny_bmp_page();
+        page.dpi = 96;
+        page.dpi_y = 96;
+        page.width = 2400;
+        for height in [3374, 3382] {
+            page.height = height;
+            assert_eq!(super::PaperCrop::A4.feeder_density(&page, (300, 300)), (300, 300));
+        }
+        page.width = 794;
+        page.height = 1122;
+        assert_eq!(super::PaperCrop::A4.feeder_density(&page, (300, 300)), (96, 96));
+    }
+
+    #[test]
+    fn detected_crop_is_editable_and_an_unclear_preview_keeps_the_manual_crop() {
+        use pdfcraft_platform::scan::{Page, PageSize, Region};
+
+        let (width, height) = (128u32, 160u32);
+        let pixel_bytes = 3 * width * height;
+        let mut bytes = tiny_bmp_page().bytes;
+        bytes.resize(54 + pixel_bytes as usize, 45);
+        bytes[2..6].copy_from_slice(&(54 + pixel_bytes).to_le_bytes());
+        bytes[18..22].copy_from_slice(&width.to_le_bytes());
+        bytes[22..26].copy_from_slice(&height.to_le_bytes());
+        bytes[34..38].copy_from_slice(&pixel_bytes.to_le_bytes());
+        bytes[54..].fill(45);
+        for row in bytes[54..].chunks_exact_mut(3 * width as usize).skip(20).take(120) {
+            row[45..(3 * width as usize - 45)].fill(235);
+        }
+        let page = Page { width, height, dpi: 100, dpi_y: 100, bytes, ..tiny_bmp_page() };
+        let mut app = crate::PdfCraftApp::new();
+        app.scan.draft.page_size = Some(PageSize::Legal);
+        let job = test_job(super::ScanKind::Preview { detect_size: true }, 0, Some(1));
+        job.progress.lock().expect("test preview result").result = Some(Ok(vec![page]));
+        app.scan.job = Some(job);
+        app.poll_scan();
+
+        let draft = &mut app.scan.draft;
+        assert_eq!(draft.size_detection, Some(super::SizeDetection::Suggested));
+        assert!(draft.selection.is_some(), "a suggested region is outlined");
+        let detected = draft.region().expect("suggested physical crop");
+        assert!(detected.left > 0 && detected.top > 0 && detected.width < 1280 && detected.height < 1600);
+
+        draft.apply_paper_size(super::PaperCrop::A4, (11692, 16535));
+        let manual = Region { width: 8267, height: 11692, ..detected };
+        assert_eq!(draft.region(), Some(manual));
+        assert!(draft.selection.is_none());
+        assert_eq!(draft.size_detection, None);
+        assert_eq!(draft.page_size, Some(PageSize::Legal), "the Advanced size is independent");
+
+        app.take_preview(vec![tiny_bmp_page()], true);
+        assert_eq!(app.scan.draft.size_detection, Some(super::SizeDetection::Uncertain));
+        assert_eq!(app.scan.draft.region(), Some(manual));
+        app.scan.draft.clear_region();
+        assert_eq!(app.scan.draft.size_detection, None);
+        assert_eq!(app.scan.draft.region(), None);
+    }
+
+    #[test]
+    fn standard_suggestions_expand_only_close_supported_crops_at_the_bed_origin() {
+        use super::PaperCrop;
+        use pdfcraft_platform::scan::Region;
+
+        let bed = (11692, 16535);
+        let observed = Region { left: 0, top: 0, width: 8161, height: 11611 };
+        assert_eq!(PaperCrop::suggest(observed, bed), Some(PaperCrop::A4));
+        assert_eq!(PaperCrop::suggest(Region { width: 7800, ..observed }, bed), None);
+        assert_eq!(PaperCrop::suggest(Region { top: 20, ..observed }, bed), None);
+        assert_eq!(PaperCrop::suggest(Region { height: 11700, ..observed }, bed), None);
+        assert_eq!(PaperCrop::suggest(observed, (8200, 12000)), None);
+    }
+
+    #[test]
+    fn brother_preview_bounds_suggest_a4_with_outward_rounding() {
+        use super::{PaperCrop, SizeDetection};
+        use pdfcraft_platform::scan::Region;
+
+        let mut draft = ScanDraft { preview: Some(PreviewImage::new(1136, 1674, (100, 100), Vec::new())), ..ScanDraft::default() };
+        let bounds = Some((0, 0, 816, 1161));
+        draft.apply_detected_size(bounds, Some((8200, 12000)));
+        assert_eq!(draft.size_detection, Some(SizeDetection::Suggested));
+        assert_eq!(draft.region(), Some(Region { left: 0, top: 0, width: 8161, height: 11611 }));
+
+        draft.apply_detected_size(bounds, Some((11360, 16740)));
+        assert_eq!(draft.size_detection, Some(SizeDetection::SuggestedPaper(PaperCrop::A4)));
+        assert_eq!(draft.paper_crop, Some(PaperCrop::A4));
+        assert_eq!(draft.region(), Some(Region { left: 0, top: 0, width: 8267, height: 11692 }));
+
+        draft.remember_selection(Some((0, 0, 780, 1160)));
+        assert_eq!(draft.paper_crop, None);
+        assert_eq!(draft.size_detection, None);
+    }
+
+    #[test]
+    fn scanned_pdf_uses_each_pages_delivered_dpi_on_both_axes() {
+        let mut app = crate::PdfCraftApp::new();
+        let first = pdfcraft_platform::scan::Page { dpi: 36, dpi_y: 72, ..tiny_bmp_page() };
+        let second = pdfcraft_platform::scan::Page { dpi: 72, dpi_y: 36, ..tiny_bmp_page() };
+        app.open_scanned_pdf_named("Scan.pdf", &[first, second]);
+        let id = app.views.first().expect("scan opened").id;
+        let doc = app.session.get(id).expect("scan document");
+        let sizes: Vec<_> = doc.info.pages.iter().map(|page| (page.width, page.height)).collect();
+        assert_eq!(sizes, [(4.0, 2.0), (2.0, 4.0)]);
+    }
+
+    #[test]
+    fn streaming_keeps_the_paper_size_of_each_scan_job() {
+        use super::{PaperCrop, ScanKind};
+
+        let mut app = crate::PdfCraftApp::new();
+        let bed = (11692, 16535);
+        app.scan.draft.apply_paper_size(PaperCrop::A4, bed);
+        let mut job = test_job(ScanKind::Create, 0, Some(1));
+        job.source = Source::Glass;
+        job.paper_crop = app.scan.draft.paper_crop;
+        app.scan.job = Some(job);
+        app.scan.draft.clear_region();
+        app.apply_scanned_pages(ScanKind::Create, vec![tiny_bmp_page()]);
+
+        let id = app.views.first().expect("scan opened").id;
+        let mut job = test_job(ScanKind::Insert(id), 0, Some(1));
+        job.source = Source::Glass;
+        app.scan.job = Some(job);
+        let native_page = pdfcraft_platform::scan::Page { dpi: 72, dpi_y: 72, ..tiny_bmp_page() };
+        app.apply_scanned_pages(ScanKind::Insert(id), vec![native_page]);
+
+        let doc = app.session.get(id).expect("scan document");
+        let (w, h) = PaperCrop::A4.extent_points();
+        assert_eq!(doc.info.pages.len(), 2);
+        assert!((f64::from(doc.info.pages[0].width) - w).abs() < 0.001 && (f64::from(doc.info.pages[0].height) - h).abs() < 0.001);
+        assert_eq!((doc.info.pages[1].width, doc.info.pages[1].height), (2.0, 2.0));
+    }
+
+    #[test]
+    fn the_preview_uses_delivered_dpi_for_display_drag_and_inch_fields() {
+        let mut app = crate::PdfCraftApp::new();
+        app.take_preview(vec![pdfcraft_platform::scan::Page { dpi: 100, dpi_y: 200, ..tiny_bmp_page() }], false);
+        let draft = &mut app.scan.draft;
+        assert_eq!(draft.preview.as_ref().expect("preview decoded").display_size(), egui::vec2(2.0, 1.0));
+
+        draft.remember_selection(Some((0, 0, 2, 2)));
+        assert_eq!(draft.region(), Some(pdfcraft_platform::scan::Region { left: 0, top: 0, width: 21, height: 11 }));
+        assert_eq!((draft.width_in, draft.height_in), (0.021, 0.011));
+        assert_eq!(super::overlay(draft), Some((0, 0, 2, 2)));
+
+        draft.selection = None;
+        (draft.left_in, draft.top_in, draft.width_in, draft.height_in) = (0.01, 0.005, 0.01, 0.005);
+        assert_eq!(super::overlay(draft), Some((1, 1, 2, 2)));
+    }
+
+    #[test]
+    fn the_preview_pointer_can_reach_the_last_row_and_column_of_a_large_image() {
+        let rect = egui::Rect::from_min_size(Pos2::new(10.0, 20.0), egui::vec2(360.0, 200.0));
+        assert_eq!(super::pixel_at(rect, 4000, 2000, rect.max), (3999, 1999));
+        assert_eq!(super::pixel_at(rect, 4000, 2000, rect.max + egui::vec2(5.0, 5.0)), (3999, 1999));
+        assert_eq!(super::pixel_at(rect, 4000, 2000, rect.min - egui::vec2(5.0, 5.0)), (0, 0));
+    }
+
+    #[test]
+    fn the_preview_texture_is_reused_until_it_is_replaced_or_hidden() {
+        let ctx = egui::Context::default();
+        let mut app = crate::PdfCraftApp::new();
+        let changes = |mut output: egui::FullOutput| {
+            let uploaded = output.textures_delta.set.keys().copied().find(|id| *id != egui::TextureId::default());
+            let freed = std::mem::take(&mut output.textures_delta.free);
+            output.textures_delta.clear();
+            (uploaded, freed)
+        };
+        let render = |app: &mut crate::PdfCraftApp| {
+            changes(ctx.run_ui(egui::RawInput::default(), |ui| {
+                let tokens = crate::theme::Tokens::get(ui.ctx());
+                super::paint_preview(ui, &mut app.scan.draft, &tokens, false);
+            }))
+        };
+
+        app.take_preview(vec![tiny_bmp_page()], false);
+        let first = render(&mut app).0.expect("the first frame uploads the preview");
+        let (uploaded, freed) = render(&mut app);
+        assert_eq!(uploaded, None);
+        assert!(!freed.contains(&first));
+
+        let mut replacement = tiny_bmp_page();
+        replacement.bytes[56] = 255;
+        app.take_preview(vec![replacement], false);
+        let (uploaded, freed) = render(&mut app);
+        let second = uploaded.expect("a new scan of the same size uploads a new preview");
+        assert_ne!(second, first);
+        assert!(freed.contains(&first));
+
+        app.scan_dialog_closed();
+        let (_, freed) = changes(ctx.run_ui(egui::RawInput::default(), |_| {}));
+        assert!(freed.contains(&second));
+        let reopened = render(&mut app).0.expect("restoring the dialog uploads the retained preview");
+        app.scan.draft.set_source(Source::Feeder);
+        let (uploaded, freed) = render(&mut app);
+        assert_eq!(uploaded, None);
+        assert!(freed.contains(&reopened));
+    }
+
     /// GUI bookkeeping: pages that stream in over several poll batches all land in the one
     /// document opened by the first batch.
     #[test]
@@ -3827,6 +4350,8 @@ mod tests {
     fn test_job(kind: ScanKind, received: u32, expected_total: Option<u32>) -> super::ScanJob {
         super::ScanJob {
             kind,
+            feeder_sheet: None,
+            paper_crop: None,
             create_doc: None,
             pages_in_create: 0,
             create_file_index: 0,
@@ -4651,8 +5176,7 @@ mod host_tests {
 
     #[test]
     fn a_new_scanner_or_source_drops_the_preview_and_the_snap() {
-        let mut draft =
-            ScanDraft { device: "a".into(), preview: Some(PreviewImage { width: 1, height: 1, dpi: 75, rgba: vec![0; 4] }), ..ScanDraft::default() };
+        let mut draft = ScanDraft { device: "a".into(), preview: Some(PreviewImage::new(1, 1, (75, 75), vec![0; 4])), ..ScanDraft::default() };
         let mut settings = shared::Settings { scanner: "b".into(), ..shared::Settings::default() };
         assert!(pull_settings(&mut draft, &settings));
         assert_eq!(draft.device, "b");

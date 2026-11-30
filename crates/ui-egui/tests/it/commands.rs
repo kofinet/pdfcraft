@@ -769,6 +769,23 @@ fn ctrl_tab_steps_through_the_tabs_in_order_and_wraps_around() {
 }
 
 #[test]
+fn scanner_is_reachable_from_home_without_an_open_pdf() {
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
+        let mut app = PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        app
+    });
+    h.run_steps(4);
+    assert!(h.state().active.is_none());
+    h.get_by_label("Scan & OCR").click();
+    h.run_steps(2);
+    h.get_by_label("From scanner…").click();
+    h.run_steps(2);
+    assert_eq!(h.state().dialog, Some(Dialog::Scanner));
+    assert!(h.state().active.is_none());
+}
+
+#[test]
 fn scan_acquire_opens_the_scanner_dialog() {
     let mut h = harness();
     assert!(h.state_mut().execute("scan.acquire"));
@@ -778,6 +795,7 @@ fn scan_acquire_opens_the_scanner_dialog() {
         h.get_by_label("Create PDF");
         h.get_by_label("Insert scanned pages");
         h.get_by_label("Multiple files");
+        h.get_by_label("Auto-detect page size");
     } else {
         // No backend: the dialog says so and lists no devices.
         h.get_by_label("Scanning needs Windows (WIA) in this version.");

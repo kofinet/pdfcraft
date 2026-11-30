@@ -92,6 +92,7 @@ mod frame_guard;
 mod hooks;
 mod persist;
 mod platform;
+mod scan_page_edges;
 mod scan_ui;
 #[cfg(not(target_arch = "wasm32"))]
 mod script_dialog;

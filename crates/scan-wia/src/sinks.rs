@@ -27,6 +27,7 @@ use windows::Win32::System::Com::{
 use windows::core::{BSTR, implement};
 
 use crate::ffi;
+use crate::frame::VerifiedCrop;
 
 // ---------------------------------------------------------------------------------------------
 // Raw-pointer helpers. They are private and are called only with the pointer arguments COM passed
@@ -96,6 +97,7 @@ pub(crate) struct TransferState {
     pub(crate) device: Option<IWiaItem2>,
     pub(crate) feeder: bool,
     pub(crate) rule: PageRule,
+    pub(crate) crop: Option<VerifiedCrop>,
     pub(crate) cancel: Option<CancelToken>,
     pub(crate) progress: Option<ProgressToken>,
     /// Inbox WSD: trust `ulTransferredBytes`, not `lPercentComplete` (peaks ~40 then snaps to 100).
@@ -221,7 +223,7 @@ fn cancel_requested(state: &RefCell<TransferState>) -> bool {
 /// Convert the page's bytes into a `Page` (applying the black-and-white rule) and keep it, also publishing it
 /// to the progress token.
 fn report_page(state: &mut TransferState, bytes: Vec<u8>) {
-    let page = page_from_bytes(&bytes, state.rule, state.pages.len());
+    let page = page_from_bytes(bytes, state.rule, state.crop, state.pages.len());
     if let Some(progress) = &state.progress {
         progress.push_page(page.clone());
     }
@@ -229,8 +231,18 @@ fn report_page(state: &mut TransferState, bytes: Vec<u8>) {
 }
 
 /// The page as delivered, or a real 1-bit BMP when a black-and-white request got deeper data.
-fn page_from_bytes(bytes: &[u8], rule: PageRule, index: usize) -> Page {
-    let (page, from_bits) = bw::page_for(bytes, rule);
+fn page_from_bytes(mut bytes: Vec<u8>, rule: PageRule, crop: Option<VerifiedCrop>, index: usize) -> Page {
+    if let Some(crop) = crop
+        && crop.correct_bmp_density(&mut bytes)
+    {
+        let (x, y) = crop.dpi;
+        log::warn!("scan: corrected the verified BMP crop density from 96 × 96 to {x} × {y} dpi");
+        let trace = AcquireTrace::from_env();
+        if trace.enabled() {
+            trace.phase("corrected_bmp_crop_density", &[("dpi_x", &x.to_string()), ("dpi_y", &y.to_string())]);
+        }
+    }
+    let (page, from_bits) = bw::page_for(&bytes, rule);
     if let Some(from_bits) = from_bits {
         log::info!("scan: page {} came back {from_bits}-bit for a black-and-white request; thresholded to 1-bit", index + 1);
         let trace = AcquireTrace::from_env();
@@ -437,6 +449,7 @@ pub(crate) struct Bands {
     pub(crate) pages: Vec<Page>,
     pub(crate) limit: usize,
     pub(crate) rule: PageRule,
+    pub(crate) crop: Option<VerifiedCrop>,
     pub(crate) error: Option<String>,
     pub(crate) progress: Option<ProgressToken>,
     /// Uncompressed BMP estimate for the current page (header + padded rows).
@@ -556,7 +569,7 @@ pub(crate) fn finish_band(state: &mut Bands) -> Result<(), String> {
     let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(&path);
     if !bytes.is_empty() {
-        let page = page_from_bytes(&bytes, state.rule, state.pages.len());
+        let page = page_from_bytes(bytes, state.rule, state.crop, state.pages.len());
         if let Some(progress) = &state.progress {
             progress.push_page(page.clone());
         }

@@ -128,3 +128,9 @@ Use the operating system's scheduler (Task Scheduler on Windows, cron elsewhere)
   `--continue` is only safe for a job in the `interrupted` state (a cause a person cured, with pages kept and a choice made), and
   `--i-checked-the-scanner` should be given by a person, not by the schedule.
 - A scanner that is busy at the scheduled time is retried by the job itself (waiting, within a small budget). An explicitly chosen feeder that is empty or jammed is not retried by the job; with source Auto the acquisition may fall back to the glass once.
+
+## Flatbed page-size preview
+
+From Home, open **Scan & OCR**, choose **From scanner…**, select the scanner and choose **Bed**. **Auto-detect page size** acquires one fresh preview and looks for the boundary of the physical sheet. Review the suggested outline before choosing **Create PDF**. When a sheet lies at the bed origin and the measured outline closely matches one supported standard size, the dialog can suggest A4, A3 or Letter. Accepting that suggestion, or choosing the size manually, keeps the standard PDF sheet size when the scanner misses a narrow border. The captured image keeps its physical scale. The final scan uses the selected output resolution and colour mode.
+
+When the paper and backing look alike, the preview can report unclear edges. Choose a supported size under **Paper size…**, drag on the preview, or enter the crop dimensions in inches. **Clear region** restores the full area. A manual crop stays available after an inconclusive detection. Separate preview passes are available on the flatbed only.
